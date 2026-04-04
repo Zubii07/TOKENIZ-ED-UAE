@@ -1,14 +1,33 @@
 """
 Profit Comparison Dashboard for Retailers
-Streamlit UI – connects to the FastAPI backend for scraping & calculations.
+Single Streamlit App – All backend logic integrated directly.
 """
 
 import streamlit as st
-import requests
 import pandas as pd
 import plotly.graph_objects as go
 import plotly.express as px
 import time
+import os
+import random
+import logging
+from typing import Optional
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
+
+# Get Apify token from environment (or Streamlit secrets)
+APIFY_TOKEN = os.getenv("APIFY_API_TOKEN", "")
+if not APIFY_TOKEN:
+    # Try Streamlit secrets for cloud deployment
+    try:
+        APIFY_TOKEN = st.secrets.get("APIFY_API_TOKEN", "")
+    except:
+        pass
 
 # ─── Page Config ─────────────────────────────────────────────────────────────
 
@@ -19,7 +38,174 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-BACKEND = "http://localhost:8000"
+# ─── Store Configs ─────────────────────────────────────────────────────────
+
+STORES = [
+    {"name": "Carrefour",     "url": "https://www.carrefouruae.com"},
+    {"name": "Union Coop",    "url": "https://www.unioncoop.ae"},
+    {"name": "Al Adil Coop",  "url": "https://www.aladilgroup.com"},
+    {"name": "Sharjah Coop",  "url": "https://www.sharjahcoop.ae"},
+]
+
+
+# ─── Backend Functions (Integrated) ──────────────────────────────────────────
+
+def scrape_with_apify(query: str) -> list:
+    """Use Apify's generic web scraper to fetch prices from retail sites."""
+    if not APIFY_TOKEN:
+        logger.warning("No APIFY_API_TOKEN found")
+        return []
+    
+    try:
+        from apify_client import ApifyClient
+        client = ApifyClient(APIFY_TOKEN)
+
+        urls_to_scrape = [
+            f"{store['url']}/search?q={query.replace(' ', '+')}"
+            for store in STORES
+        ]
+
+        run_input = {
+            "startUrls": [{"url": u} for u in urls_to_scrape],
+            "pageFunction": """
+                async function pageFunction(context) {
+                    const { $, request } = context;
+                    const results = [];
+                    const storeMap = {
+                        'carrefouruae.com': 'Carrefour',
+                        'unioncoop.ae': 'Union Coop',
+                        'aladilgroup.com': 'Al Adil Coop',
+                        'sharjahcoop.ae': 'Sharjah Coop',
+                    };
+                    const storeName = Object.entries(storeMap).find(([k]) => request.url.includes(k))?.[1] || 'Unknown';
+                    $('[class*="product"], [class*="item"]').slice(0, 3).each((_, el) => {
+                        const name = $(el).find('[class*="name"], [class*="title"]').first().text().trim();
+                        const rawPrice = $(el).find('[class*="price"]').first().text().trim();
+                        const price = parseFloat(rawPrice.replace(/[^0-9.]/g, ''));
+                        if (name && !isNaN(price) && price > 0) {
+                            results.push({ store: storeName, product: name, price });
+                        }
+                    });
+                    return results;
+                }
+            """,
+            "maxRequestsPerCrawl": 20,
+        }
+
+        run = client.actor("apify/web-scraper").call(run_input=run_input)
+        items = []
+        for item in client.dataset(run["defaultDatasetId"]).iterate_items():
+            if isinstance(item, list):
+                items.extend(item)
+            elif isinstance(item, dict) and "store" in item:
+                items.append(item)
+
+        return items if items else []
+
+    except Exception as e:
+        logger.warning(f"Apify scraping failed: {e}")
+        return []
+
+
+def generate_mock_prices(query: str) -> list:
+    """
+    Realistic mock price data for UAE grocery retail.
+    Used when Apify token is absent or scraping fails.
+    """
+    base_price = round(random.uniform(6.5, 18.0), 2)
+    noise = lambda: round(random.uniform(-1.5, 2.5), 2)
+
+    product_name = query.title()
+
+    return [
+        {"store": "Carrefour",    "price": round(base_price + noise(), 2), "product": product_name},
+        {"store": "Union Coop",   "price": round(base_price + noise(), 2), "product": product_name},
+        {"store": "Al Adil Coop", "price": round(base_price + noise(), 2), "product": product_name},
+        {"store": "Sharjah Coop", "price": round(base_price + noise(), 2), "product": product_name},
+    ]
+
+
+def normalize_product_name(name: str, query: str) -> str:
+    """Normalize scraped product names back to the search query if too different."""
+    if not name or len(name) < 3:
+        return query.title()
+    query_words = set(query.lower().split())
+    name_words  = set(name.lower().split())
+    overlap = query_words & name_words
+    if len(overlap) / max(len(query_words), 1) < 0.3:
+        return query.title()
+    return name[:60] if len(name) > 60 else name
+
+
+def scrape_prices(query: str) -> list:
+    """
+    Scrape product prices from UAE retail stores.
+    Falls back to realistic mock data if Apify is unavailable.
+    """
+    query = query.strip()
+    if not query:
+        return []
+
+    # Attempt live scrape with token from environment
+    results = []
+    if APIFY_TOKEN:
+        logger.info(f"Attempting Apify scrape for: {query}")
+        results = scrape_with_apify(query)
+
+    # Fallback to mock data
+    if not results:
+        logger.info("Using mock price data (Apify unavailable or returned empty)")
+        results = generate_mock_prices(query)
+
+    # Normalise & validate
+    cleaned = []
+    for r in results:
+        price = r.get("price", 0)
+        if not isinstance(price, (int, float)) or price <= 0:
+            continue
+        cleaned.append({
+            "store": r.get("store", "Unknown"),
+            "price": round(float(price), 2),
+            "product": normalize_product_name(r.get("product", ""), query),
+        })
+
+    return cleaned
+
+
+def calculate_profit(dist_price: float, supp_price: float, sell_price: float) -> dict:
+    """Calculate distributor vs supplier profit comparison."""
+    sp  = sell_price
+    dp  = dist_price
+    sup = supp_price
+
+    # Validation
+    if sp <= 0:
+        return {"error": "Selling price must be > 0."}
+    if dp < 0 or sup < 0:
+        return {"error": "Prices cannot be negative."}
+    if dp >= sp:
+        return {"error": "Distributor price must be less than selling price."}
+    if sup >= sp:
+        return {"error": "Supplier price must be less than selling price."}
+
+    dist_profit  = round(sp - dp,  2)
+    supp_profit  = round(sp - sup, 2)
+    dist_margin  = round((dist_profit / sp) * 100, 2)
+    supp_margin  = round((supp_profit / sp) * 100, 2)
+
+    if dist_profit == 0:
+        return {"error": "Distributor profit is zero; cannot calculate increase."}
+
+    # Use margin point increase instead of % profit increase
+    margin_point_increase = round(supp_margin - dist_margin, 1)
+
+    return {
+        "distributor_profit": dist_profit,
+        "supplier_profit": supp_profit,
+        "distributor_margin": dist_margin,
+        "supplier_margin": supp_margin,
+        "profit_increase": margin_point_increase,
+    }
 
 # ─── Custom CSS ──────────────────────────────────────────────────────────────
 
@@ -282,41 +468,22 @@ if "last_query" not in st.session_state:
 # ─── Helper Functions ─────────────────────────────────────────────────────────
 
 def call_scrape(query: str) -> list:
+    """Directly call the scrape function (no HTTP needed)."""
     try:
-        resp = requests.post(
-            f"{BACKEND}/scrape",
-            json={"query": query},
-            timeout=60,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except requests.exceptions.ConnectionError:
-        st.error("⚠️ Cannot connect to backend. Make sure the API server is running on port 8000.")
-        return []
-    except requests.exceptions.HTTPError as e:
-        st.error(f"Scrape error: {e.response.json().get('detail', str(e))}")
-        return []
+        return scrape_prices(query)
     except Exception as e:
-        st.error(f"Unexpected error: {e}")
+        st.error(f"Scrape error: {e}")
         return []
 
 
 def call_calculate(dist_p: float, supp_p: float, sell_p: float) -> dict | None:
+    """Directly call the calculate function (no HTTP needed)."""
     try:
-        resp = requests.post(
-            f"{BACKEND}/calculate",
-            json={
-                "distributor_price": dist_p,
-                "supplier_price": supp_p,
-                "selling_price": sell_p,
-            },
-            timeout=10,
-        )
-        resp.raise_for_status()
-        return resp.json()
-    except requests.exceptions.HTTPError as e:
-        st.error(f"Calculation error: {e.response.json().get('detail', str(e))}")
-        return None
+        result = calculate_profit(dist_p, supp_p, sell_p)
+        if "error" in result:
+            st.error(f"Calculation error: {result['error']}")
+            return None
+        return result
     except Exception as e:
         st.error(f"Unexpected error: {e}")
         return None
@@ -490,7 +657,7 @@ if st.session_state.prices:
         )
 
         st.dataframe(styled_df, use_container_width=True, hide_index=True)
-        st.caption("🟢 Green row = lowest price across all stores")
+        st.markdown('<p style="color: #94a3b8; font-size: 0.85rem; margin-top: 0.5rem;">🟢 Green row = lowest price across all stores</p>', unsafe_allow_html=True)
 
     with col_right:
         st.markdown("#### 📊 Price by Store")
